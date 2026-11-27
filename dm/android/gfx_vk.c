@@ -87,6 +87,7 @@ static pthread_mutex_t g_bk = PTHREAD_MUTEX_INITIALIZER;   // the replay is one 
 static __thread int t_bk_sub;   // this thread holds g_bk for a submission (mtl_sub_begin to mtl_sub_commit): see BK_LOCK
 
 // ---------------- The device ----------------
+static int g_gfxstream;   // the Android Studio emulator's GPU (gfxstream, "Goldfish GFXStream (...)"): its ASTC samples wrong and its present timing stalls (astc_cpu, DM_VK_PRESENT_TIMING)
 static int g_driver_id;   // VkPhysicalDeviceDriverProperties driverID, 0 when not known (the start record, vk_start.c)
 static int g_qcom_driver;   // Qualcomm's own Vulkan driver, not another on an Adreno such as Turnip (VkPhysicalDeviceDriverProperties driverID; vk_init)
 static uint32_t g_sg_stages = VK_SHADER_STAGE_ALL;   // the stages that run subgroup operations (subgroupSupportedStages; spv_limits.h); all when not known
@@ -174,6 +175,7 @@ static int vk_try(char *why, size_t nwhy) {
           VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &dp}; vkGetPhysicalDeviceProperties2(g_vk.pd, &p2); id = dp.driverID;
           LOG("[vk] driver ID %d: %s, %s", (int)id, dp.driverName, dp.driverInfo); }
       g_driver_id = (int)id;
+      g_gfxstream = strcasestr(g_vk.props.deviceName, "gfxstream") != NULL;
       g_qcom_driver = id ? id == VK_DRIVER_ID_QUALCOMM_PROPRIETARY : g_vk.props.vendorID == 0x5143 && (g_vk.props.driverVersion & 0x80000000u); }
     const char *dext[20]; uint32_t nde = 0;   // every extension below at once: swapchain, divisor, stencil export, format list, memory report, host query reset, device fault, descriptor indexing, robustness2,
                                               // shader module identifier, pipeline creation cache control, display timing and the three of task / mesh shaders; raw global memory's (gm_feat_take, gm_np_take) take what of the 19 is left
@@ -182,7 +184,9 @@ static int vk_try(char *why, size_t nwhy) {
     if (vk_driver_name() && ((forced = vk_driver_fail("extensions")) || !g_vk.has_surface || !g_vk.has_swapchain)) {
         free(de); return vk_failed(why, nwhy, forced ? "no window extensions" : !g_vk.has_surface ? "no VK_KHR_android_surface" : "no VK_KHR_swapchain", NULL, VK_SUCCESS, forced); }
     { const char *e = getenv("DM_VK_PRESENT_TIMING");   // frames start on the display's vsyncs and are shown at a time given with them (gfx_vk_vsync.inc); Android's loader implements it on every driver
-      if (g_vk.has_swapchain && has_ext(de, nd, "VK_GOOGLE_display_timing") && !(e && *e == '0')) { dext[nde++] = "VK_GOOGLE_display_timing"; g_vk.has_display_timing = 1; } }
+      // gfxstream (the Android Studio emulator): with it on, Nine Sols' frames took 150-190 ms in submit+present for 2-7 ms of GPU (9 fps); off, 58 fps median (27 Nov 2026)
+      int off = e ? *e == '0' : g_gfxstream; if (g_gfxstream && !e) LOG("[vk] gfxstream (the emulator): present timing not used (DM_VK_PRESENT_TIMING=1 uses it)");
+      if (g_vk.has_swapchain && has_ext(de, nd, "VK_GOOGLE_display_timing") && !off) { dext[nde++] = "VK_GOOGLE_display_timing"; g_vk.has_display_timing = 1; } }
     // NVN vertex streams step per N instances (gfx_vk_draw.inc pipe_get). The KHR extension (core in Vulkan 1.4) has the EXT's structures and type values: a device that
     // offers only it (the Mali-G715) read every such stream per instance before. Its property supportsNonZeroFirstInstance says whether a draw may start past instance 0
     int divisor = has_ext(de, nd, "VK_EXT_vertex_attribute_divisor"), div_khr = !divisor && has_ext(de, nd, "VK_KHR_vertex_attribute_divisor");
@@ -1416,7 +1420,7 @@ enum { CONV_NONE, CONV_BC1, CONV_BC2, CONV_BC3, CONV_BC4, CONV_BC4S, CONV_BC5, C
 enum { CONV_ASTC = 32 };
 static const uint8_t astc_dims[14][2] = {{4,4},{5,4},{5,5},{6,5},{6,6},{8,5},{8,6},{8,8},{10,5},{10,6},{10,8},{10,10},{12,10},{12,12}};
 static int astc_cpu(void) {   // whether ASTC textures are decoded on the CPU
-    static int v = -1; if (v < 0) { const char *e = getenv("DM_VK_ASTC_CPU"); v = e && *e == '1' ? 1 : e && *e == '0' ? 0 : !g_vk.has_astc; } return v;
+    static int v = -1; if (v < 0) { const char *e = getenv("DM_VK_ASTC_CPU"); v = e && *e == '1' ? 1 : e && *e == '0' ? 0 : !g_vk.has_astc || g_gfxstream; } return v;   // gfxstream reports ASTC and samples it wrong (Nine Sols' world drew nothing)
 }
 static VkFormat astc_target(VkFormat f, int *conv, int *px) {   // the decoded format of an ASTC one
     *conv = CONV_ASTC + (int)(f - VK_FORMAT_ASTC_4x4_UNORM_BLOCK); *px = 4;
@@ -1649,7 +1653,7 @@ static vtex *vt_create(const tex_t *t) {
     if (nf >= VK_FORMAT_ASTC_4x4_UNORM_BLOCK && nf <= VK_FORMAT_ASTC_12x12_SRGB_BLOCK && astc_cpu()) {
         f = astc_target(nf, &conv, &px);
         static int n; if (n++ < 4) LOG("[vk] ASTC texture (VkFormat %d, %ux%u, ser=%llu) decoded on the CPU into VkFormat %d (%s)", (int)nf, (unsigned)t->d.width, (unsigned)t->d.height,
-                                       (unsigned long long)t->serial, (int)f, g_vk.has_astc ? "DM_VK_ASTC_CPU=1" : "the GPU has no ASTC");
+                                       (unsigned long long)t->serial, (int)f, !g_vk.has_astc ? "the GPU has no ASTC" : getenv("DM_VK_ASTC_CPU") ? "DM_VK_ASTC_CPU=1" : "gfxstream, the emulator");
     } else if (nf >= VK_FORMAT_ASTC_4x4_UNORM_BLOCK && nf <= VK_FORMAT_ASTC_12x12_SRGB_BLOCK && !g_vk.has_astc) { RED_ONCE(13, "ASTC texture on a GPU without ASTC and DM_VK_ASTC_CPU=0: not decoded"); return NULL; }
     VkFormatProperties fp; vkGetPhysicalDeviceFormatProperties(g_vk.pd, f, &fp);
     VkFormatFeatureFlags ff = fp.optimalTilingFeatures;
