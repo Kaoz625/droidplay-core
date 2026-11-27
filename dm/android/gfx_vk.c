@@ -78,6 +78,8 @@
 #define BCDEC_STATIC
 #define BCDEC_BC4BC5_PRECISE
 #include "../third_party/bcdec/bcdec.h"
+#include "astc_dec.h"   // ASTC decoded on the CPU (astc_cpu)
+static int astc_cpu(void);
 
 static int vk_debug(void) { static int v = -1; if (v < 0) v = getenv("DM_VK_DEBUG") != NULL; return v; }   // DM_VK_DEBUG=1: a log line per upload and texture-to-buffer copy
 #define RED_ONCE(id, ...) do { static int once_; if (!once_) { once_ = 1; LOG("[RED] [vk] " __VA_ARGS__); } } while (0)   // a flag: a counter (!once_++) overflowed on a path taken every draw
@@ -302,7 +304,7 @@ static int vk_try(char *why, size_t nwhy) {
     { void crash_set_gfx_hook(void (*)(void)); crash_set_gfx_hook(pb_dump); }   // a crash dump lists the pipelines being built (gfx_vk_draw.inc)
     { void crash_set_mark_hook(void (*)(void)); crash_set_mark_hook(pb_mark); }   // and a crash in a build is recorded first, for the next start (pk_guard.h)
     LOG("[vk] %s (Vulkan %u.%u.%u): BC %s, ASTC %s", g_vk.props.deviceName, VK_API_VERSION_MAJOR(g_vk.props.apiVersion), VK_API_VERSION_MINOR(g_vk.props.apiVersion),
-        VK_API_VERSION_PATCH(g_vk.props.apiVersion), g_vk.has_bc ? "native" : "decoded on the CPU", g_vk.has_astc ? "native" : "missing");
+        VK_API_VERSION_PATCH(g_vk.props.apiVersion), g_vk.has_bc ? "native" : "decoded on the CPU", astc_cpu() ? "decoded on the CPU" : g_vk.has_astc ? "native" : "missing");
     vk_start_device(g_vk.props.deviceName, g_driver_id);
     return 1;
 }
@@ -1408,6 +1410,18 @@ static VkFormat vk_of_mtl(uint32_t m) {
 }
 // BC decoded on the CPU when the GPU has no BC: the format the decoder writes
 enum { CONV_NONE, CONV_BC1, CONV_BC2, CONV_BC3, CONV_BC4, CONV_BC4S, CONV_BC5, CONV_BC5S, CONV_BC6H, CONV_BC6HS, CONV_BC7, CONV_U16H, CONV_S16H };
+// ASTC decoded on the CPU into RGBA8 (astc_dec.h): conv = CONV_ASTC + (VkFormat - ASTC_4x4_UNORM), so its block size is (conv - CONV_ASTC) >> 1 in Vulkan's order and
+// its sRGB bit (conv - CONV_ASTC) & 1. Used where the GPU has no ASTC, or always with DM_VK_ASTC_CPU=1 (env.txt): for a GPU whose ASTC is emulated and samples wrong.
+// DM_VK_ASTC_CPU=0: never (ASTC textures read as missing where the GPU has none, as before)
+enum { CONV_ASTC = 32 };
+static const uint8_t astc_dims[14][2] = {{4,4},{5,4},{5,5},{6,5},{6,6},{8,5},{8,6},{8,8},{10,5},{10,6},{10,8},{10,10},{12,10},{12,12}};
+static int astc_cpu(void) {   // whether ASTC textures are decoded on the CPU
+    static int v = -1; if (v < 0) { const char *e = getenv("DM_VK_ASTC_CPU"); v = e && *e == '1' ? 1 : e && *e == '0' ? 0 : !g_vk.has_astc; } return v;
+}
+static VkFormat astc_target(VkFormat f, int *conv, int *px) {   // the decoded format of an ASTC one
+    *conv = CONV_ASTC + (int)(f - VK_FORMAT_ASTC_4x4_UNORM_BLOCK); *px = 4;
+    return ((f - VK_FORMAT_ASTC_4x4_UNORM_BLOCK) & 1) ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+}
 // A 16-bit normalized colour format the GPU cannot filter linearly, made as the 16-bit float format of its channels where that one filters (and draws, and blends where
 // the normalized one does): the Xclipse 950 filters none of R16_UNORM, R16G16_UNORM, R16G16B16A16_UNORM and their SNORM forms (no SAMPLED_IMAGE_FILTER_LINEAR), and
 // the Adreno 830 and Mali-G715 filter them all. A Maxwell sampler filters them, and games count on it: Brilliant Diamond's water simulation steps its R16G16_UNORM
@@ -1479,6 +1493,7 @@ static VkFormat bc_target(VkFormat f, int *conv, int *px) {
 }
 // Decode a w×h (texels) region of BC blocks (rows of src_pitch bytes) into px-byte texels (rows of dst_pitch bytes); edge blocks are clipped
 static void bc_decode(int conv, const uint8_t *src, size_t src_pitch, uint32_t w, uint32_t h, uint8_t *dst, size_t dst_pitch, int px) {
+    if (conv >= CONV_ASTC) { int k = conv - CONV_ASTC; astc_decode_rows(src, src_pitch, astc_dims[k >> 1][0], astc_dims[k >> 1][1], k & 1, w, h, dst, dst_pitch); return; }
     if (conv == CONV_U16H || conv == CONV_S16H) {   // 16-bit normalized texels as halves (n16_half): rows of w texels of px bytes
         for (uint32_t y = 0; y < h; y++) {
             const uint8_t *s = src + y * src_pitch; uint8_t *d = dst + y * dst_pitch;
@@ -1631,7 +1646,11 @@ static vtex *vt_create(const tex_t *t) {
     // integer image read through a float declaration is undefined in Vulkan
     if (rows) switch (f) { case VK_FORMAT_R32_UINT: case VK_FORMAT_R32_SINT: f = VK_FORMAT_R32_SFLOAT; break; case VK_FORMAT_R32G32_UINT: case VK_FORMAT_R32G32_SINT: f = VK_FORMAT_R32G32_SFLOAT; break;
                            case VK_FORMAT_R32G32B32A32_UINT: case VK_FORMAT_R32G32B32A32_SINT: f = VK_FORMAT_R32G32B32A32_SFLOAT; break; default: break; }
-    if (nf >= VK_FORMAT_ASTC_4x4_UNORM_BLOCK && nf <= VK_FORMAT_ASTC_12x12_SRGB_BLOCK && !g_vk.has_astc) { RED_ONCE(13, "ASTC texture on a GPU without ASTC: not decoded yet"); return NULL; }
+    if (nf >= VK_FORMAT_ASTC_4x4_UNORM_BLOCK && nf <= VK_FORMAT_ASTC_12x12_SRGB_BLOCK && astc_cpu()) {
+        f = astc_target(nf, &conv, &px);
+        static int n; if (n++ < 4) LOG("[vk] ASTC texture (VkFormat %d, %ux%u, ser=%llu) decoded on the CPU into VkFormat %d (%s)", (int)nf, (unsigned)t->d.width, (unsigned)t->d.height,
+                                       (unsigned long long)t->serial, (int)f, g_vk.has_astc ? "DM_VK_ASTC_CPU=1" : "the GPU has no ASTC");
+    } else if (nf >= VK_FORMAT_ASTC_4x4_UNORM_BLOCK && nf <= VK_FORMAT_ASTC_12x12_SRGB_BLOCK && !g_vk.has_astc) { RED_ONCE(13, "ASTC texture on a GPU without ASTC and DM_VK_ASTC_CPU=0: not decoded"); return NULL; }
     VkFormatProperties fp; vkGetPhysicalDeviceFormatProperties(g_vk.pd, f, &fp);
     VkFormatFeatureFlags ff = fp.optimalTilingFeatures;
     if (f == VK_FORMAT_D32_SFLOAT_S8_UINT && !(ff & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT)) {   // Depth32F_S8 → D24S8 where the GPU has no D32S8 attachment
@@ -1740,7 +1759,7 @@ static int vt_storage_up(vtex *v) {
         else { ext = 1; cf |= VK_IMAGE_CREATE_EXTENDED_USAGE_BIT; }
     }
     VkImageUsageFlags u = v->usage | VK_IMAGE_USAGE_STORAGE_BIT; VkImageFormatProperties ip;
-    const char *why = v->conv ? "a BC texture decoded on the CPU" : v->samples > 1 ? "multisample" : v->aspect != VK_IMAGE_ASPECT_COLOR_BIT ? "depth or stencil" : !sf ? "no format of it the GPU stores to" : NULL;
+    const char *why = v->conv ? "a BC / ASTC texture decoded on the CPU" : v->samples > 1 ? "multisample" : v->aspect != VK_IMAGE_ASPECT_COLOR_BIT ? "depth or stencil" : !sf ? "no format of it the GPU stores to" : NULL;
     if (!why && (vkGetPhysicalDeviceImageFormatProperties(g_vk.pd, f, v->type, VK_IMAGE_TILING_OPTIMAL, u, cf, &ip) != VK_SUCCESS || ip.maxExtent.width < v->w || ip.maxExtent.height < v->h
                  || ip.maxExtent.depth < v->d || ip.maxMipLevels < v->levels || ip.maxArrayLayers < v->layers)) why = "the GPU takes no storage image of its size and format";
     VkImage img = VK_NULL_HANDLE; VkDeviceMemory mem = VK_NULL_HANDLE; VkMemoryRequirements mr; uint64_t msz = 0; uint32_t mty = 0;
